@@ -21,16 +21,19 @@ messages between the page and TAIT Navigator as OSC over UDP. It needs Node.js (
 
 | Address | Arguments | When |
 |---|---|---|
-| /kiosk/code | s code | The checkmark is touched |
-| /kiosk/start | s code, i players, i seconds | Navigator said the code is valid |
+| /kiosk/code | i code | The checkmark is touched |
+| /kiosk/start | i code, i players, i seconds | Navigator said the code is valid |
 | /kiosk/status | i busy (1), i players, i seconds left | At the start and every 2 seconds during a game |
-| /kiosk/complete | i score, s team code | The game ends |
+| /kiosk/complete | i score, i team code | The game ends |
 | /kiosk/status | i 0, i 0, i 0 | The game ends |
 | /kiosk/ready | i 1 | The game ends, and when the bridge connects |
 
 The game ends when the time runs out, every quiz is won, the player touches Save progress, the page resets
 after 90 seconds without a touch, or a code is locked out. The score is the number of correct answers
 tapped during the game.
+
+Codes are sent as whole numbers. A code that starts with zero loses it, so 0738 arrives as 738.
+To send codes as text instead, set `CODE_AS_NUMBER` to `false` near the top of the Navigator section in `index.html`.
 
 ## What the page expects back from Navigator
 

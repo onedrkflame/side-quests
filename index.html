@@ -291,10 +291,10 @@ function press(k) {
 /* ---------- Navigator (OSC over UDP, through the bridge program on this computer) ---------- */
 const BRIDGE = (location.hostname === "localhost" || location.hostname === "127.0.0.1") ? "" : "http://localhost:8787";
 const OSC = {                          // PLACEHOLDER addresses: change these to match your Navigator
-  code:     "/kiosk/code",             // s code                         sent when the checkmark is touched
-  start:    "/kiosk/start",            // s code, i players, i seconds   sent when Navigator says the code is valid
+  code:     "/kiosk/code",             // i code                         sent when the checkmark is touched
+  start:    "/kiosk/start",            // i code, i players, i seconds   sent when Navigator says the code is valid
   status:   "/kiosk/status",           // i busy, i players, i seconds   sent every STATUS_EVERY seconds during a game
-  complete: "/kiosk/complete",         // i score, s teamCode            sent when the game ends
+  complete: "/kiosk/complete",         // i score, i teamCode            sent when the game ends
   ready:    "/kiosk/ready",            // i 1                            sent when the game ends (game is ready)
   reply:    "/navigator/codeResult",   // i valid (1 or 0), optional i players, optional i seconds   expected FROM Navigator
 };
@@ -302,6 +302,8 @@ const DEFAULT_PLAYERS = 1;   // used when Navigator's reply does not include a p
 const GAME_SECONDS = 600;    // used when Navigator's reply does not include a time
 const STATUS_EVERY = 2;      // seconds between busy / players / time remaining messages
 const REPLY_WAIT = 4000;     // how long to wait for Navigator to answer a code, in milliseconds
+const CODE_AS_NUMBER = true; // send codes to Navigator as a whole number (1234) instead of text ("1234")
+const codeArg = c => CODE_AS_NUMBER ? Number(c) : c;   // note: a code such as 0738 is sent as 738
 
 let bridgeUp = false, pendingCode = null, replyTimer, game = null;
 
@@ -346,7 +348,7 @@ function submitCode() {
   pendingCode = code;
   clearTimeout(replyTimer);
   replyTimer = setTimeout(() => { if (pendingCode === code) { pendingCode = null; codeResult(false, "No answer from Navigator"); } }, REPLY_WAIT);
-  sendOSC(OSC.code, [code]).then(ok => { if (!ok && pendingCode === code) { pendingCode = null; clearTimeout(replyTimer); codeResult(false, "Could not reach Navigator"); } });
+  sendOSC(OSC.code, [codeArg(code)]).then(ok => { if (!ok && pendingCode === code) { pendingCode = null; clearTimeout(replyTimer); codeResult(false, "Could not reach Navigator"); } });
 }
 
 function codeResult(valid, message, info) {
@@ -368,7 +370,7 @@ function beginGame(info) {
   const players = info.players > 0 ? Math.round(info.players) : DEFAULT_PLAYERS;
   const seconds = info.seconds > 0 ? Math.round(info.seconds) : GAME_SECONDS;
   game = { code: currentCode, players, endAt: Date.now() + seconds * 1000, score: 0, left: seconds, over: false };
-  sendOSC(OSC.start, [game.code, players, seconds]);
+  sendOSC(OSC.start, [codeArg(game.code), players, seconds]);
   sendOSC(OSC.status, [1, players, seconds]);
   $("clockWrap").classList.add("on"); $("clock").textContent = fmtTime(seconds);
   game.tick = setInterval(() => {
@@ -383,7 +385,7 @@ function beginGame(info) {
 function endGame() {
   if (!game || game.over) return;
   game.over = true; clearInterval(game.tick);
-  sendOSC(OSC.complete, [game.score, game.code]);
+  sendOSC(OSC.complete, [game.score, codeArg(game.code)]);
   sendOSC(OSC.status, [0, 0, 0]);
   sendOSC(OSC.ready, [1]);
   game = null; $("clockWrap").classList.remove("on");
