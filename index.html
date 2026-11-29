@@ -70,6 +70,12 @@ button{font:inherit;color:inherit;cursor:pointer}
 .codebox.ok{background:var(--ok);border-color:var(--ok);color:#fff;font-size:34px}
 .codebox.no{background:var(--bad);border-color:var(--bad);color:#fff;font-size:36px;animation:shake .3s}
 .key.fn{font-size:26px}
+.key.go{background:var(--ok);border-color:var(--ok);color:#fff;font-size:56px}
+.bridge{margin:24px 0 0;text-align:center;font-size:18px;color:#9cc2bd}
+.bridge.up{color:#4cd48a}
+.score .t b{color:#ffd76a}
+.score .t{display:none}
+.score .t.on{display:inline}
 .gate{position:fixed;inset:0;z-index:15;display:none;place-items:center;background:#000;color:#fff;padding:24px;overflow:auto}
 .gate.on{display:grid}
 .gate h2{margin:0 0 28px;font-size:clamp(36px,6vw,64px);text-align:center;font-weight:700}
@@ -122,7 +128,7 @@ button{font:inherit;color:inherit;cursor:pointer}
   <section class="main">
     <header class="topbar">
       <h1 id="prompt">Choose a topic</h1>
-      <div class="score" aria-live="polite"><span class="f">Found <b id="found">0</b> of <b id="total">0</b></span><span class="m">Misses <b id="misses">0</b></span></div>
+      <div class="score" aria-live="polite"><span class="f">Found <b id="found">0</b> of <b id="total">0</b></span><span class="m">Misses <b id="misses">0</b></span><span class="t" id="clockWrap">Time <b id="clock">0:00</b></span></div>
     </header>
     <div class="stage">
       <div class="wave" aria-hidden="true"></div>
@@ -136,7 +142,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     </div>
   </section>
 </div>
-<div class="gate" id="gate"><div class="gate-inner"><h2>Enter your code</h2><div class="keys" id="gateKeys"></div></div></div>
+<div class="gate" id="gate"><div class="gate-inner"><h2>Enter your code</h2><div class="keys" id="gateKeys"></div><p class="bridge" id="bridgeStatus"></p></div></div>
 <div class="attract" id="attract"><div><h2>Side quests</h2><p id="attractMsg">Touch to begin</p></div></div>
 
 <script>
@@ -262,10 +268,10 @@ function buildKeypad(grid) {
   clearTimeout(codeTimer); entry = ""; codeLock = false;
   const box = document.createElement("div"); box.id = "codebox"; box.setAttribute("aria-live", "polite");
   grid.appendChild(box); showEntry();
-  ["1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "\u232b"].forEach(k => {
+  ["1", "2", "3", "4", "5", "6", "7", "8", "9", "\u232b", "0", "\u2713"].forEach(k => {
     const b = document.createElement("button");
-    b.className = "cell key" + (k.length > 1 || k === "\u232b" ? " fn" : ""); b.textContent = k;
-    b.setAttribute("aria-label", k === "\u232b" ? "Backspace" : k);
+    b.className = "cell key" + (k === "\u232b" ? " fn" : k === "\u2713" ? " go" : ""); b.textContent = k;
+    b.setAttribute("aria-label", k === "\u232b" ? "Backspace" : k === "\u2713" ? "Submit code" : k);
     b.addEventListener("click", () => press(k));
     grid.appendChild(b);
   });
@@ -273,25 +279,129 @@ function buildKeypad(grid) {
 
 function press(k) {
   if (codeLock) return;
-  if (k === "Clear") entry = "";
-  else if (k === "\u232b") entry = entry.slice(0, -1);
+  if (k === "\u2713") {
+    if (entry.length < 4) { const b = $("codebox"); b.className = "codebox no"; b.textContent = "Enter 4 digits"; codeLock = true; codeTimer = setTimeout(() => { codeLock = false; showEntry(); }, 900); return; }
+    submitCode(); return;
+  }
+  if (k === "\u232b") entry = entry.slice(0, -1);
   else if (entry.length < 4) entry += k;
   showEntry();
-  if (entry.length === 4) checkCode();
 }
 
-function checkCode() {
+/* ---------- Navigator (OSC over UDP, through the bridge program on this computer) ---------- */
+const BRIDGE = (location.hostname === "localhost" || location.hostname === "127.0.0.1") ? "" : "http://localhost:8787";
+const OSC = {                          // PLACEHOLDER addresses: change these to match your Navigator
+  code:     "/kiosk/code",             // s code                         sent when the checkmark is touched
+  start:    "/kiosk/start",            // s code, i players, i seconds   sent when Navigator says the code is valid
+  status:   "/kiosk/status",           // i busy, i players, i seconds   sent every STATUS_EVERY seconds during a game
+  complete: "/kiosk/complete",         // i score, s teamCode            sent when the game ends
+  ready:    "/kiosk/ready",            // i 1                            sent when the game ends (game is ready)
+  reply:    "/navigator/codeResult",   // i valid (1 or 0), optional i players, optional i seconds   expected FROM Navigator
+};
+const DEFAULT_PLAYERS = 1;   // used when Navigator's reply does not include a player count
+const GAME_SECONDS = 600;    // used when Navigator's reply does not include a time
+const STATUS_EVERY = 2;      // seconds between busy / players / time remaining messages
+const REPLY_WAIT = 4000;     // how long to wait for Navigator to answer a code, in milliseconds
+
+let bridgeUp = false, pendingCode = null, replyTimer, game = null;
+
+function showBridge() {
+  const el = $("bridgeStatus"); if (!el) return;
+  el.className = "bridge" + (bridgeUp ? " up" : "");
+  el.textContent = bridgeUp ? "Navigator connected" : "Navigator not connected. Using the saved code list.";
+}
+
+function sendOSC(address, args) {
+  if (!bridgeUp) return Promise.resolve(false);
+  return fetch(BRIDGE + "/send", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, args }) })
+    .then(r => r.ok).catch(() => false);
+}
+
+function connectBridge() {
+  let es;
+  try { es = new EventSource(BRIDGE + "/events"); } catch (e) { return; }
+  es.onopen = () => { bridgeUp = true; showBridge(); if (!game) sendIdle(); };
+  es.onerror = () => { bridgeUp = false; showBridge(); };     // the browser reconnects by itself
+  es.onmessage = ev => { try { onNavigator(JSON.parse(ev.data)); } catch (e) {} };
+}
+
+function sendIdle() { sendOSC(OSC.status, [0, 0, 0]); sendOSC(OSC.ready, [1]); }
+
+function onNavigator(m) {
+  if (m.address !== OSC.reply || !pendingCode) return;
+  const code = pendingCode; pendingCode = null; clearTimeout(replyTimer);
+  const valid = ["1", "true", "valid"].includes(String(m.args[0]).toLowerCase());
+  codeResult(valid, valid ? "Code accepted ✓" : "Wrong code", { code, players: Number(m.args[1]), seconds: Number(m.args[2]) });
+}
+
+/* ---------- Checking a code ---------- */
+function submitCode() {
   codeLock = true;
-  const locked = (blockedCodes[entry] || 0) > Date.now();
-  const hit = locked ? null : CODES[entry], box = $("codebox");
-  box.innerHTML = "";
-  if (hit) { currentCode = entry; fails = 0; loadProgress(entry); box.className = "codebox ok"; box.textContent = hit.message; }
-  else { box.className = "codebox no"; box.textContent = locked ? "Code locked" : "Wrong code"; }
+  const code = entry, box = $("codebox");
+  if ((blockedCodes[code] || 0) > Date.now()) return codeResult(false, "Code locked");
+  if (!bridgeUp) {      // no bridge running: fall back to the saved code list so the page still works
+    return CODES[code] ? codeResult(true, CODES[code].message, { code }) : codeResult(false, "Wrong code");
+  }
+  box.className = "codebox"; box.textContent = "Checking…";
+  pendingCode = code;
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(() => { if (pendingCode === code) { pendingCode = null; codeResult(false, "No answer from Navigator"); } }, REPLY_WAIT);
+  sendOSC(OSC.code, [code]).then(ok => { if (!ok && pendingCode === code) { pendingCode = null; clearTimeout(replyTimer); codeResult(false, "Could not reach Navigator"); } });
+}
+
+function codeResult(valid, message, info) {
+  const box = $("codebox"); box.innerHTML = "";
+  if (valid) { currentCode = entry; fails = 0; loadProgress(entry); box.className = "codebox ok"; }
+  else box.className = "codebox no";
+  box.textContent = message;
   codeTimer = setTimeout(() => {
     entry = ""; codeLock = false;
-    if (hit) { $("gate").classList.remove("on"); start(TOPICS[0], false, true); } else showEntry();
-  }, hit ? 1500 : 1400);
+    if (valid) { $("gate").classList.remove("on"); beginGame(info || {}); start(TOPICS[0], false, true); } else showEntry();
+  }, valid ? 1500 : 1400);
 }
+
+/* ---------- The game: start, busy status, time remaining, score, complete ---------- */
+const fmtTime = s => Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+
+function beginGame(info) {
+  endGame();
+  const players = info.players > 0 ? Math.round(info.players) : DEFAULT_PLAYERS;
+  const seconds = info.seconds > 0 ? Math.round(info.seconds) : GAME_SECONDS;
+  game = { code: currentCode, players, endAt: Date.now() + seconds * 1000, score: 0, left: seconds, over: false };
+  sendOSC(OSC.start, [game.code, players, seconds]);
+  sendOSC(OSC.status, [1, players, seconds]);
+  $("clockWrap").classList.add("on"); $("clock").textContent = fmtTime(seconds);
+  game.tick = setInterval(() => {
+    if (!game) return;
+    game.left = Math.max(0, Math.ceil((game.endAt - Date.now()) / 1000));
+    $("clock").textContent = fmtTime(game.left);
+    if (game.left <= 0) return timeUp();
+    if (game.left % STATUS_EVERY === 0) sendOSC(OSC.status, [1, game.players, game.left]);
+  }, 1000);
+}
+
+function endGame() {
+  if (!game || game.over) return;
+  game.over = true; clearInterval(game.tick);
+  sendOSC(OSC.complete, [game.score, game.code]);
+  sendOSC(OSC.status, [0, 0, 0]);
+  sendOSC(OSC.ready, [1]);
+  game = null; $("clockWrap").classList.remove("on");
+}
+
+function timeUp() {
+  const score = game ? game.score : 0;
+  endGame();
+  $("award").hidden = true;
+  $("doneTitle").textContent = "Time is up";
+  $("doneText").textContent = "Final score: " + score;
+  $("doneNext").textContent = "Finish"; $("doneNext").style.display = "";
+  doneAction = logout;
+  $("done").classList.add("on");
+  clearTimeout(failTimer); failTimer = setTimeout(logout, 10000);
+}
+
+window.addEventListener("pagehide", () => endGame());
 
 /* ---------- Saved wins (kept per code, so logging out never loses them) ---------- */
 const store = (() => { try { return JSON.parse(localStorage.getItem("sideQuestsProgress") || "{}"); } catch (e) { return {}; } })();
@@ -330,7 +440,7 @@ function pick(c, label) {
   c.disabled = true;
   const mi = document.querySelector('#nav [data-id="' + topic.id + '"]'); if (mi) mi.classList.remove("complete");   // a round in progress is not complete; finish() puts the check back
   if (round.correct.has(label)) {
-    c.classList.add("ok"); found++; if (partial[topic.id]) partial[topic.id].found.push(label);
+    c.classList.add("ok"); found++; if (game) game.score++; if (partial[topic.id]) partial[topic.id].found.push(label);
     if (found === round.correct.size) finish();
   } else { c.classList.add("no"); misses++; if (partial[topic.id]) partial[topic.id].wrong.push(label); if (topic.maxMisses && misses >= topic.maxMisses) { score(); fail(); return; } }
   score();
@@ -358,10 +468,15 @@ function finish() {
   $("achName").textContent = wizard ? "You’re a number wizard!" : topic.label + " complete";
   $("doneTitle").textContent = "You did it! 🎉";
   $("doneText").textContent = misses === 0 ? "Perfect round, no wrong taps." : "You found all " + found + " with " + misses + (misses === 1 ? " wrong tap." : " wrong taps.");
+  if (game && document.querySelectorAll("#nav .item.complete").length === document.querySelectorAll("#nav .item").length) {
+    endGame();                                           // every quiz is won: the game is complete
+    $("doneNext").textContent = "Finish"; doneAction = logout;
+  }
   setTimeout(() => $("done").classList.add("on"), 500);
 }
 
 function lockout() {
+  endGame();
   fails = 0; partial = {}; start(TOPICS[0]);
   $("attract").classList.add("on");
   if (currentCode) {
@@ -411,6 +526,7 @@ $("collapse").addEventListener("click", () => {
 document.addEventListener("contextmenu", e => e.preventDefault());
 let idleTimer;
 function logout() {
+  endGame();
   savePartial(); partial = {};
   clearTimeout(idleTimer); clearTimeout(failTimer);
   completed.clear(); wizardDone = false; fails = 0; strikes = 0;
@@ -442,9 +558,10 @@ function wake() {
   $("attract").classList.remove("on");
   if (!IDLE_SECONDS) return;
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => { $("attract").classList.add("on"); partial = {}; completed.clear(); wizardDone = false; fails = 0; strikes = 0; document.querySelectorAll("#nav .item.complete").forEach(b => b.classList.remove("complete")); start(TOPICS[0]); }, IDLE_SECONDS * 1000);
+  idleTimer = setTimeout(() => { endGame(); $("attract").classList.add("on"); partial = {}; completed.clear(); wizardDone = false; fails = 0; strikes = 0; document.querySelectorAll("#nav .item.complete").forEach(b => b.classList.remove("complete")); start(TOPICS[0]); }, IDLE_SECONDS * 1000);
 }
 ["pointerdown", "keydown"].forEach(ev => document.addEventListener(ev, wake, true));
+connectBridge(); showBridge();
 start(TOPICS[0]); $("attract").classList.add("on");
 </script>
 </body>
